@@ -40,6 +40,8 @@ details{margin-top:13px;font-size:.88rem}
 summary{cursor:pointer;font-weight:750;color:var(--green)}
 .picker-help p{margin-top:8px;color:var(--muted);word-break:keep-all}
 .text-button{background:none;border:0;padding:7px 0;text-decoration:underline;font-weight:700}
+#choose-multiple{display:block;width:100%;min-height:44px;margin-top:6px;color:var(--green)}
+#choose-multiple:disabled{opacity:.65}
 .card{background:#fff;padding:clamp(20px,3.4vw,36px);border:1px solid var(--line);border-radius:25px;box-shadow:0 14px 38px #2145360c}
 label{display:block;font-weight:800;font-size:.96rem;margin-bottom:7px}
 label span{font-size:.825rem;margin-left:5px;color:var(--muted);font-weight:550}
@@ -262,7 +264,7 @@ function updateControls() {
   start.disabled = !enabled || running || selecting || !pending.length;
   start.hidden = onIOS && (running || !pending.some(job => job.state === 'error'));
   start.textContent = running ? '업로드 중…' : pending.some(job => job.ticket) ? '이어 올리기' : '파일 올리기';
-  chooser.disabled = filesInput.disabled = preview || (onIOS && (!enabled || selecting));
+  chooser.disabled = chooseMultiple.disabled = filesInput.disabled = preview || (onIOS && (!enabled || selecting));
   get('#queue').hidden = !queue.length;
   get('#queue-title').textContent = '파일 ' + queue.length + '개';
   for (const job of queue) job.action.disabled = running && Boolean(job.file);
@@ -298,7 +300,7 @@ function append(job) {
   job.action.type = 'button';
   job.action.onclick = () => {
     if (job.state === 'needsFile') {
-      get('#files').click();
+      chooser.click();
       return;
     }
     queue.splice(queue.indexOf(job), 1);
@@ -355,8 +357,19 @@ async function select(files) {
 }
 
 const chooser = get('#choose');
+const chooseMultiple = get('#choose-multiple');
 const filesInput = get('#files');
-chooser.onclick = () => filesInput.click();
+chooseMultiple.hidden = !onIOS;
+if (onIOS) {
+  get('#choose-label').textContent = '사진·영상 1개 선택';
+  get('#choose-limit').textContent = '파일당 최대 5GB';
+}
+function openPicker(multiple) {
+  filesInput.multiple = multiple;
+  filesInput.click();
+}
+chooser.onclick = () => openPicker(!onIOS);
+chooseMultiple.onclick = () => openPicker(true);
 filesInput.onchange = () => {
   const chosen = Array.from(filesInput.files);
   filesInput.value = '';
@@ -512,14 +525,14 @@ void checkAvailability();
       <p id="ios-auto-upload" class="input-note" hidden>이름을 적으려면 먼저 입력해 주세요. 사진·영상 선택을 완료하면 바로 보내요.</p>
       <button class="drop" id="choose" type="button">
         <span class="plus" aria-hidden="true">+</span>
-        <strong>사진·영상 선택</strong>
-        <span>여러 개 선택 가능 · 파일당 최대 5GB</span>
+        <strong id="choose-label">사진·영상 선택</strong>
+        <span id="choose-limit">여러 개 선택 가능 · 파일당 최대 5GB</span>
       </button>
+      <button class="text-button" id="choose-multiple" type="button" hidden>여러 개 한 번에 선택</button>
       <input type="file" id="files" multiple accept="image/*,video/*,.heic,.heif,.dng,.cr2,.cr3,.mov,.mkv,.avi,.mts,.m2ts" hidden>
       <details class="picker-help" id="ios-picker-help" hidden>
         <summary>아이폰에서 파란 체크가 반응하지 않나요?</summary>
-        <p>체크를 한 번 누른 뒤 기다려 주세요. 아이폰이 원본을 준비하는 동안 사진 선택 화면이 그대로 보일 수 있어요.</p>
-        <p>계속 그대로라면 사진 앱에서 항목을 골라 <strong>공유 → 무수정 원본 내보내기 → 나의 iPhone</strong>에 저장해 주세요. 여기서 <strong>사진·영상 선택 → 파일 선택</strong>을 눌러 저장한 파일을 올릴 수 있어요.</p>
+        <p>여러 개 선택 화면을 닫고 <strong>사진·영상 1개 선택</strong>을 사용해 주세요. 먼저 고른 파일이 올라가는 동안 다음 파일을 고를 수 있어요.</p>
       </details>
       <p class="input-note">완료 표시 전에는 화면을 켜두세요. 중단되면 같은 파일을 골라 이어 올릴 수 있어요.</p>
       <div id="queue" hidden>
