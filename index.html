@@ -57,6 +57,7 @@ input::placeholder{color:#64766f}
 .browser-link{display:grid;place-items:center;text-decoration:none}
 #browser-handoff p{margin-top:8px;color:var(--muted)}
 .input-note,.notice{font-size:.86rem;color:var(--muted);margin:11px 0;word-break:keep-all}
+.notice:empty{display:none}
 .notice:not(:empty){padding:9px 11px;background:#eef5ee;border-radius:8px}
 .notice.bad{color:#812e27;background:#fff0ec}
 #queue{margin-top:17px}
@@ -177,6 +178,7 @@ const onIOS = /iPhone|iPad|iPod/i.test(userAgent) || (/Macintosh/i.test(userAgen
 const inMobileKakao = /KAKAOTALK/i.test(userAgent) && (/Android/i.test(userAgent) || onIOS);
 const browserHandoff = pageOptions.get('external') === '1';
 get('#ios-picker-help').hidden = !onIOS;
+get('#ios-auto-upload').hidden = !onIOS;
 
 if (browserHandoff) {
   pageOptions.delete('external');
@@ -216,8 +218,8 @@ try {
   saved = Object.fromEntries(Object.entries(saved).filter(([, job]) => Date.now() - job.updated < 7 * 86_400_000));
 } catch {}
 
-const showNotice = (message, bad = false) => {
-  const node = get('#file-notice');
+const showNotice = (message, bad = false, selector = '#file-notice') => {
+  const node = get(selector);
   node.textContent = message;
   node.classList.toggle('bad', bad);
 };
@@ -256,8 +258,11 @@ function sizeLabel(size) {
 
 function updateControls() {
   const pending = queue.filter(job => job.file && ['ready', 'error'].includes(job.state));
-  get('#start').disabled = !enabled || running || selecting || !pending.length;
-  get('#start').textContent = running ? '업로드 중…' : pending.some(job => job.ticket) ? '이어 올리기' : '파일 올리기';
+  const start = get('#start');
+  start.disabled = !enabled || running || selecting || !pending.length;
+  start.hidden = onIOS && (running || !pending.some(job => job.state === 'error'));
+  start.textContent = running ? '업로드 중…' : pending.some(job => job.ticket) ? '이어 올리기' : '파일 올리기';
+  chooser.disabled = filesInput.disabled = preview || (onIOS && (!enabled || selecting));
   get('#queue').hidden = !queue.length;
   get('#queue-title').textContent = '파일 ' + queue.length + '개';
   for (const job of queue) job.action.disabled = running && Boolean(job.file);
@@ -311,9 +316,11 @@ for (const [key, details] of Object.entries(saved)) {
 }
 
 async function select(files) {
-  if (selecting) return;
+  if (selecting || (onIOS && !enabled)) return;
+  const sender = onIOS ? get('#sender').value.trim() : undefined;
   selecting = true;
   updateControls();
+  if (files.length) showNotice('선택한 파일을 확인하고 있어요.', false, '#selection-notice');
   const rejected = [];
   for (const file of files) {
     if (!file.size || file.size > fileLimit || !allowed.test(file.name)) {
@@ -324,8 +331,8 @@ async function select(files) {
       const key = await fingerprint(file);
       const existing = queue.find(job => job.key === key);
       if (existing) {
-        if (existing.state === 'needsFile') {
-          Object.assign(existing, { file, state: 'ready' });
+        if (existing.state === 'needsFile' || (onIOS && existing.state === 'error')) {
+          Object.assign(existing, { file, sender, state: 'ready' });
           updateRow(existing);
         }
         continue;
@@ -335,20 +342,20 @@ async function select(files) {
         continue;
       }
       const previous = saved[key];
-      append({ file, key, name: file.name, size: file.size, offset: 0, ...previous, state: 'ready' });
+      append({ file, key, name: file.name, size: file.size, offset: 0, ...previous, sender, state: 'ready' });
     } catch {
       rejected.push(file.name);
     }
   }
-  showNotice(rejected.length ? '추가할 수 없는 파일 ' + rejected.length + '개가 있어요. 파일 형식과 용량을 확인해 주세요.' : '', Boolean(rejected.length));
+  showNotice(rejected.length ? '추가할 수 없는 파일 ' + rejected.length + '개가 있어요. 파일 형식과 용량을 확인해 주세요.' : '',
+    Boolean(rejected.length), '#selection-notice');
   selecting = false;
   updateControls();
+  if (onIOS) void startUpload(true);
 }
 
 const chooser = get('#choose');
 const filesInput = get('#files');
-chooser.disabled = preview;
-filesInput.disabled = preview;
 chooser.onclick = () => filesInput.click();
 filesInput.onchange = () => {
   const chosen = Array.from(filesInput.files);
@@ -430,9 +437,10 @@ async function keepAwake() {
 }
 document.addEventListener('visibilitychange', keepAwake);
 
-get('#start').onclick = async () => {
-  const jobs = queue.filter(job => job.file && ['ready', 'error'].includes(job.state));
-  if (!enabled || running || !jobs.length) return;
+async function startUpload(readyOnly = false) {
+  if (!enabled || running || selecting) return;
+  const jobs = queue.filter(job => job.file && (job.state === 'ready' || (!readyOnly && job.state === 'error')));
+  if (!jobs.length) return;
   const sender = get('#sender').value.trim();
   running = true;
   updateControls();
@@ -440,16 +448,22 @@ get('#start').onclick = async () => {
   void keepAwake();
   let next = 0;
   const processQueue = async () => {
-    while (next < jobs.length) await upload(jobs[next++], sender);
+    while (next < jobs.length) {
+      const job = jobs[next++];
+      await upload(job, job.sender ?? sender);
+    }
   };
   await Promise.all([processQueue(), processQueue()]);
-  running = false;
   if (wakeLock) await wakeLock.release().catch(() => {});
+  running = false;
   updateControls();
   const complete = jobs.filter(job => job.state === 'done').length;
   showNotice(complete === jobs.length ? '파일 ' + complete + '개 제출 완료. 이제 창을 닫아도 돼요.' :
     '완료 ' + complete + '개 · 중단 ' + (jobs.length - complete) + '개. 다시 올리기를 눌러 주세요.', complete !== jobs.length);
-};
+  if (onIOS) void startUpload(true);
+}
+
+get('#start').onclick = () => void startUpload();
 
 async function checkAvailability() {
   const banner = get('#availability');
@@ -495,6 +509,7 @@ void checkAvailability();
       <div id="availability" class="banner" role="status" hidden></div>
       <label for="sender">보내는 분 <span>선택</span></label>
       <input id="sender" type="text" autocomplete="name" maxlength="50" placeholder="이름 또는 닉네임">
+      <p id="ios-auto-upload" class="input-note" hidden>이름을 적으려면 먼저 입력해 주세요. 사진·영상 선택을 완료하면 바로 보내요.</p>
       <button class="drop" id="choose" type="button">
         <span class="plus" aria-hidden="true">+</span>
         <strong>사진·영상 선택</strong>
@@ -511,6 +526,7 @@ void checkAvailability();
         <h2 id="queue-title"></h2>
         <ul id="items"></ul>
       </div>
+      <p id="selection-notice" class="notice" role="status"></p>
       <p id="file-notice" class="notice" role="status"></p>
       <button class="primary" id="start" type="button" disabled>파일 올리기</button>
     </section>
