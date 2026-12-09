@@ -15,7 +15,7 @@ body{margin:0;min-width:280px}
 button,input{font:inherit;color:inherit}
 button{cursor:pointer}
 button:disabled{cursor:default}
-button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #2d7a60;outline-offset:3px}
+a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #2d7a60;outline-offset:3px}
 .top,main,footer{width:min(1080px,calc(100% - 56px));margin-inline:auto}
 .top{height:76px;display:flex;align-items:center;gap:11px;border-bottom:1px solid var(--line);font-size:.94rem;font-weight:850;letter-spacing:-.04em}
 .brand-mark{display:grid;grid-template:repeat(2,8px)/repeat(2,8px);gap:2px}
@@ -53,6 +53,8 @@ input::placeholder{color:#64766f}
 .primary:hover:not(:disabled){background:#0c3d2d}
 .primary:disabled{background:#e5ede7;color:#52665d}
 .banner{background:#eaf2ea;padding:10px 12px;border-radius:10px;font-size:.86rem;margin-bottom:16px;word-break:keep-all}
+.browser-link{display:grid;place-items:center;text-decoration:none}
+#browser-handoff p{margin-top:8px;color:var(--muted)}
 .input-note,.notice{font-size:.86rem;color:var(--muted);margin:11px 0;word-break:keep-all}
 .notice:not(:empty){padding:9px 11px;background:#eef5ee;border-radius:8px}
 .notice.bad{color:#812e27;background:#fff0ec}
@@ -164,10 +166,39 @@ function createPagesTransport(bridgeUrl, key) {
 
 const createTransport = key => createPagesTransport("https://script.google.com/macros/s/AKfycbzPKcvoJLlDGvezrv9bQ_ZED_2EaLLHdTsswTjuTCYfD39ZQHzOPfPJQ4YJTchqOFBURA/exec", key);
 
-
 const get = (selector) => document.querySelector(selector);
-const accessKey = new URLSearchParams(location.hash.slice(1)).get('key') || '';
+const shareUrl = new URL(location.href);
+const pageOptions = new URLSearchParams(shareUrl.hash.slice(1));
+const accessKey = pageOptions.get('key') || '';
 const { api, sendChunk, storageName, preview = false } = createTransport(accessKey);
+const userAgent = navigator.userAgent;
+const inMobileKakao = /KAKAOTALK/i.test(userAgent) && (/Android|iPhone|iPad|iPod/i.test(userAgent) ||
+  (/Macintosh/i.test(userAgent) && navigator.maxTouchPoints > 1));
+const browserHandoff = pageOptions.get('external') === '1';
+
+if (browserHandoff) {
+  pageOptions.delete('external');
+  shareUrl.hash = pageOptions.toString();
+  if (!inMobileKakao) history.replaceState(history.state, '', shareUrl.href);
+}
+
+if (!preview && inMobileKakao && shareUrl.protocol === 'https:') {
+  pageOptions.set('external', '1');
+  const target = new URL(shareUrl);
+  target.hash = pageOptions.toString();
+  const handoff = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(target.href);
+  get('#open-in-browser').href = handoff;
+  get('#browser-handoff').hidden = false;
+
+  try {
+    const attemptKey = 'media-intake:external-browser-attempted';
+    if (!browserHandoff && !sessionStorage.getItem(attemptKey)) {
+      sessionStorage.setItem(attemptKey, '1');
+      location.assign(handoff);
+    }
+  } catch {}
+}
+
 const storageKey = 'media-intake:v1:' + accessKey;
 const fileLimit = 5_000_000_000;
 const allowed = /\.(jpe?g|png|heic|heif|gif|webp|avif|bmp|tiff?|dng|cr2|cr3|nef|arw|raf|mp4|mov|m4v|3gp|avi|mkv|webm|mp[eg]|mpeg|mts|m2ts)$/i;
@@ -191,7 +222,7 @@ const showNotice = (message, bad = false) => {
 
 get('#copy-link').onclick = async () => {
   try {
-    await navigator.clipboard.writeText(location.href);
+    await navigator.clipboard.writeText(shareUrl.href);
     get('#copy-feedback').textContent = '링크를 복사했어요.';
   } catch {
     get('#copy-feedback').textContent = '카카오톡 메뉴에서 링크를 복사해 주세요.';
@@ -455,6 +486,10 @@ void checkAvailability();
       </div>
     </section>
     <section class="card" aria-label="사진과 영상 제출">
+      <div id="browser-handoff" class="banner" hidden>
+        <a class="primary browser-link" id="open-in-browser">브라우저로 열기</a>
+        <p>이동하지 않으면 카톡의 ⋮ 또는 공유 메뉴에서 Safari, Chrome 등 다른 브라우저를 선택해 주세요.</p>
+      </div>
       <div id="availability" class="banner" role="status" hidden></div>
       <label for="sender">보내는 분 <span>선택</span></label>
       <input id="sender" type="text" autocomplete="name" maxlength="50" placeholder="이름 또는 닉네임">
