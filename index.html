@@ -77,7 +77,364 @@ footer{padding:14px 0 27px;color:var(--muted);font-size:.82rem;border-top:1px so
   .guide{order:1;width:100%;margin-top:23px;padding-top:13px}
 }
 </style>
-  
+  <script type="module">const chunkSize = 8 * 1024 * 1024;
+const cannotConfirm = '이 브라우저에서 Google Drive 전송을 확인할 수 없어요.';
+
+function uploadError(code, message) {
+  return Object.assign(new Error(message), { code, userMessage: message });
+}
+
+function decodeSession(ticket, expectedSize) {
+  try {
+    const [encoded] = ticket.split('.');
+    const bytes = Uint8Array.from(atob(encoded.replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0));
+    const session = JSON.parse(new TextDecoder().decode(bytes));
+    const url = new URL(session.url);
+    if (url.origin === 'https://www.googleapis.com' && !url.username && !url.password && !url.hash &&
+      url.pathname === '/upload/drive/v3/files' && /^[\w-]+$/.test(url.searchParams.get('upload_id') || '') &&
+      /^(image|video)\/[\w.+-]+$/.test(session.mime) && session.size === expectedSize) return session;
+  } catch {}
+  throw uploadError(400, '유효한 전송 기록이 없어요.');
+}
+
+function createPagesTransport(bridgeUrl, key) {
+  async function api(operation, payload) {
+    if (!bridgeUrl) {
+      if (operation === 'access') return { ready: false, authorized: false };
+      throw uploadError(503, 'Google Drive 연결이 아직 준비되지 않았어요.');
+    }
+    let response;
+    try {
+      response = await fetch(bridgeUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        credentials: 'omit',
+        body: JSON.stringify({ ...payload, operation, mode: 'pages', key }),
+        signal: AbortSignal.timeout(35_000),
+      });
+    } catch {
+      throw uploadError(503, 'Google Drive 접수 서비스에 연결할 수 없어요.');
+    }
+    const result = await response.json().catch(() => null);
+    if (!response.ok || result?.ok !== true) {
+      const status = response.ok ? result?.status || 503 : response.status;
+      throw uploadError(status,
+        result?.message || 'Google Drive 전송 상태를 확인할 수 없어요.');
+    }
+    return result;
+  }
+
+  function sendChunk(job, onProgress) {
+    const session = decodeSession(job.ticket, job.size);
+    const start = job.offset;
+    const end = Math.min(start + chunkSize, job.size);
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', session.url);
+      xhr.timeout = 180_000;
+      xhr.setRequestHeader('Content-Range', 'bytes ' + start + '-' + (end - 1) + '/' + job.size);
+      xhr.upload.onprogress = event => onProgress(start + event.loaded);
+      xhr.onload = async () => {
+        if (xhr.status === 308) {
+          const match = /^bytes=0-(\d+)$/.exec(xhr.getResponseHeader('Range') || '');
+          const offset = match ? Number(match[1]) + 1 : NaN;
+          if (Number.isSafeInteger(offset) && offset > start && offset <= end && offset < job.size) {
+            resolve({ done: false, offset });
+            return;
+          }
+        }
+        if ([200, 201, 308, 400, 401, 403, 404, 409, 410].includes(xhr.status)) {
+          try {
+            resolve(await api('status', { ticket: job.ticket }));
+          } catch (error) {
+            reject(error);
+          }
+          return;
+        }
+        reject(uploadError(xhr.status, cannotConfirm));
+      };
+      xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject(uploadError(0, cannotConfirm));
+      xhr.send(job.file.slice(start, end, session.mime));
+    });
+  }
+
+  // Project pages on the same GitHub account share an origin.
+  return { api, sendChunk, storageName: 'sessionStorage', preview: !bridgeUrl };
+}
+
+const createTransport = key => createPagesTransport("https://script.google.com/macros/s/AKfycbzPKcvoJLlDGvezrv9bQ_ZED_2EaLLHdTsswTjuTCYfD39ZQHzOPfPJQ4YJTchqOFBURA/exec", key);
+
+
+const get = (selector) => document.querySelector(selector);
+const accessKey = new URLSearchParams(location.hash.slice(1)).get('key') || '';
+const { api, sendChunk, storageName, preview = false } = createTransport(accessKey);
+const storageKey = 'media-intake:v1:' + accessKey;
+const fileLimit = 5_000_000_000;
+const allowed = /\.(jpe?g|png|heic|heif|gif|webp|avif|bmp|tiff?|dng|cr2|cr3|nef|arw|raf|mp4|mov|m4v|3gp|avi|mkv|webm|mp[eg]|mpeg|mts|m2ts)$/i;
+const queue = [];
+let enabled = false;
+let running = false;
+let selecting = false;
+let wakeLock;
+let saved = {};
+
+try {
+  saved = JSON.parse(globalThis[storageName].getItem(storageKey)) || {};
+  saved = Object.fromEntries(Object.entries(saved).filter(([, job]) => Date.now() - job.updated < 7 * 86_400_000));
+} catch {}
+
+const showNotice = (message, bad = false) => {
+  const node = get('#file-notice');
+  node.textContent = message;
+  node.classList.toggle('bad', bad);
+};
+
+get('#copy-link').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(location.href);
+    get('#copy-feedback').textContent = '링크를 복사했어요.';
+  } catch {
+    get('#copy-feedback').textContent = '카카오톡 메뉴에서 링크를 복사해 주세요.';
+  }
+};
+
+function save(job) {
+  if (job.ticket && job.state !== 'done') {
+    saved[job.key] = { name: job.name, size: job.size, ticket: job.ticket, offset: job.offset, updated: Date.now() };
+  } else {
+    delete saved[job.key];
+  }
+  try { globalThis[storageName].setItem(storageKey, JSON.stringify(saved)); } catch {}
+}
+
+async function fingerprint(file) {
+  const sample = 64 * 1024;
+  const offsets = [0, Math.max(0, Math.floor(file.size / 2) - sample / 2), Math.max(0, file.size - sample)];
+  const bytes = await new Blob(offsets.map(offset => file.slice(offset, offset + sample))).arrayBuffer();
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return file.size + ':' + Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function sizeLabel(size) {
+  if (size >= 1e9) return (size / 1e9).toLocaleString('ko', { maximumFractionDigits: 1 }) + ' GB';
+  if (size >= 1e6) return (size / 1e6).toLocaleString('ko', { maximumFractionDigits: 1 }) + ' MB';
+  return Math.max(1, Math.round(size / 1e3)) + ' KB';
+}
+
+function updateControls() {
+  const pending = queue.filter(job => job.file && ['ready', 'error'].includes(job.state));
+  get('#start').disabled = !enabled || running || selecting || !pending.length;
+  get('#start').textContent = running ? '업로드 중…' : pending.some(job => job.ticket) ? '이어 올리기' : '파일 올리기';
+  get('#queue').hidden = !queue.length;
+  get('#queue-title').textContent = '파일 ' + queue.length + '개';
+  for (const job of queue) job.action.disabled = running && Boolean(job.file);
+}
+
+function updateRow(job, current = job.offset) {
+  const percent = Math.min(job.state === 'done' ? 100 : 99, Math.floor(current * 100 / job.size));
+  const label = {
+    ready: job.ticket ? '이어 올릴 준비 완료' : '대기 중',
+    needsFile: '이어 올리려면 같은 파일을 선택해 주세요',
+    sending: '업로드 중 ' + percent + '%',
+    error: job.message,
+    done: '제출 완료',
+  }[job.state];
+  const display = sizeLabel(job.size) + ' · ' + label;
+  if (job.status.textContent !== display) job.status.textContent = display;
+  job.progress.value = percent;
+  job.progress.hidden = !['sending', 'done'].includes(job.state) && !job.offset;
+  job.action.hidden = job.state === 'sending';
+  job.action.textContent = job.state === 'needsFile' ? '다시 선택' : job.state === 'done' ? '닫기' : '목록에서 빼기';
+}
+
+function append(job) {
+  const row = document.createElement('li');
+  row.className = 'item';
+  const filename = document.createElement('strong');
+  filename.textContent = job.name;
+  job.status = document.createElement('small');
+  job.progress = document.createElement('progress');
+  job.progress.max = 100;
+  job.progress.setAttribute('aria-label', job.name + ' 업로드 진행률');
+  job.action = document.createElement('button');
+  job.action.type = 'button';
+  job.action.onclick = () => {
+    if (job.state === 'needsFile') {
+      get('#files').click();
+      return;
+    }
+    queue.splice(queue.indexOf(job), 1);
+    row.remove();
+    updateControls();
+  };
+  row.append(filename, job.status, job.progress, job.action);
+  get('#items').append(row);
+  queue.push(job);
+  updateRow(job);
+}
+
+for (const [key, details] of Object.entries(saved)) {
+  append({ key, ...details, state: 'needsFile' });
+}
+
+async function select(files) {
+  if (selecting) return;
+  selecting = true;
+  updateControls();
+  const rejected = [];
+  for (const file of files) {
+    if (!file.size || file.size > fileLimit || !allowed.test(file.name)) {
+      rejected.push(file.name);
+      continue;
+    }
+    try {
+      const key = await fingerprint(file);
+      const existing = queue.find(job => job.key === key);
+      if (existing) {
+        if (existing.state === 'needsFile') {
+          Object.assign(existing, { file, state: 'ready' });
+          updateRow(existing);
+        }
+        continue;
+      }
+      if (queue.length >= 40) {
+        rejected.push(file.name);
+        continue;
+      }
+      const previous = saved[key];
+      append({ file, key, name: file.name, size: file.size, offset: 0, ...previous, state: 'ready' });
+    } catch {
+      rejected.push(file.name);
+    }
+  }
+  showNotice(rejected.length ? '추가할 수 없는 파일 ' + rejected.length + '개가 있어요. 파일 형식과 용량을 확인해 주세요.' : '', Boolean(rejected.length));
+  selecting = false;
+  updateControls();
+}
+
+const chooser = get('#choose');
+const filesInput = get('#files');
+chooser.disabled = preview;
+filesInput.disabled = preview;
+chooser.onclick = () => filesInput.click();
+filesInput.onchange = () => {
+  const chosen = Array.from(filesInput.files);
+  filesInput.value = '';
+  void select(chosen);
+};
+chooser.ondragover = (event) => {
+  event.preventDefault();
+  if (!preview) chooser.classList.add('drag');
+};
+chooser.ondragleave = () => chooser.classList.remove('drag');
+chooser.ondrop = (event) => {
+  event.preventDefault();
+  chooser.classList.remove('drag');
+  if (!preview) void select(Array.from(event.dataTransfer.files));
+};
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function upload(job, sender) {
+  job.state = 'sending';
+  updateRow(job);
+  try {
+    let checkOffset = Boolean(job.ticket);
+    let retries = 0;
+    let restarted = false;
+    while (true) {
+      try {
+        if (!job.ticket) {
+          const result = await api('start', { name: job.name, size: job.size, sender });
+          Object.assign(job, { ticket: result.ticket, offset: 0 });
+          save(job);
+        }
+        const result = checkOffset ? await api('status', { ticket: job.ticket }) : await sendChunk(job, offset => updateRow(job, offset));
+        if (!Number.isSafeInteger(result.offset) || result.offset < 0 || result.offset > job.size) throw new Error();
+        if (result.done) {
+          Object.assign(job, { state: 'done', offset: job.size, file: null });
+          break;
+        }
+        if (result.offset >= job.size || (!checkOffset && result.offset <= job.offset)) throw new Error();
+        if (result.offset > job.offset || !checkOffset) retries = 0;
+        job.offset = result.offset;
+        checkOffset = false;
+        save(job);
+        updateRow(job);
+      } catch (error) {
+        if (error.code === 410 && !restarted) {
+          const result = await api('start', { previous: job.ticket });
+          restarted = true;
+          if (result.done) {
+            Object.assign(job, { state: 'done', offset: job.size, file: null });
+            break;
+          }
+          Object.assign(job, { ticket: result.ticket, offset: 0 });
+          save(job);
+          checkOffset = false;
+          continue;
+        }
+        if (!navigator.onLine || retries >= 3 || (error.code >= 400 && error.code < 500 && ![408, 409, 429].includes(error.code))) throw error;
+        checkOffset = Boolean(job.ticket);
+        await delay(1000 * 2 ** retries++);
+      }
+    }
+  } catch (error) {
+    job.state = 'error';
+    job.message = error?.userMessage || (job.ticket ? '전송 중단 · 이어 올릴 수 있어요' : '전송 실패 · 다시 시도해 주세요');
+  }
+  save(job);
+  updateRow(job);
+}
+
+async function keepAwake() {
+  if (!running || document.hidden || wakeLock || !navigator.wakeLock) return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.onrelease = () => { wakeLock = undefined; };
+    if (!running) await wakeLock.release();
+  } catch {}
+}
+document.addEventListener('visibilitychange', keepAwake);
+
+get('#start').onclick = async () => {
+  const jobs = queue.filter(job => job.file && ['ready', 'error'].includes(job.state));
+  if (!enabled || running || !jobs.length) return;
+  const sender = get('#sender').value.trim();
+  running = true;
+  updateControls();
+  showNotice('파일을 보내고 있어요. 이 화면을 열어두세요.');
+  void keepAwake();
+  let next = 0;
+  const processQueue = async () => {
+    while (next < jobs.length) await upload(jobs[next++], sender);
+  };
+  await Promise.all([processQueue(), processQueue()]);
+  running = false;
+  if (wakeLock) await wakeLock.release().catch(() => {});
+  updateControls();
+  const complete = jobs.filter(job => job.state === 'done').length;
+  showNotice(complete === jobs.length ? '파일 ' + complete + '개 제출 완료. 이제 창을 닫아도 돼요.' :
+    '완료 ' + complete + '개 · 중단 ' + (jobs.length - complete) + '개. 다시 올리기를 눌러 주세요.', complete !== jobs.length);
+};
+
+async function checkAvailability() {
+  const banner = get('#availability');
+  try {
+    const { ready, authorized } = await api('access', {});
+    enabled = ready && authorized;
+    banner.hidden = enabled;
+    banner.textContent = ready ? '카카오톡으로 받은 전체 접수 링크를 열어주세요.' : '미리보기 · Google Drive를 연결하면 접수를 시작할 수 있어요.';
+  } catch {
+    banner.hidden = false;
+    banner.textContent = '접수 상태를 확인할 수 없어요. 잠시 후 새로고침해 주세요.';
+  }
+  updateControls();
+}
+
+updateControls();
+void checkAvailability();
+</script>
 </head>
 <body>
   <header class="top"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> 멘사코리아</header>
@@ -92,16 +449,16 @@ footer{padding:14px 0 27px;color:var(--muted);font-size:.82rem;border-top:1px so
         <details id="browser-tip">
           <summary>카카오톡에서 파일이 안 골라지나요?</summary>
           <p>카카오톡 앱 안의 메뉴에서 <b>다른 브라우저로 열기</b>를 선택해 Safari나 Chrome에서 다시 열어주세요.</p>
-          
+          <button class="text-button" id="copy-link" type="button">이 페이지 링크 복사</button>
           <p id="copy-feedback" role="status"></p>
         </details>
       </div>
     </section>
     <section class="card" aria-label="사진과 영상 제출">
-      <div id="availability" class="banner" role="status">미리보기 · Google Drive 연결 후 접수가 시작됩니다.</div>
+      <div id="availability" class="banner" role="status" hidden></div>
       <label for="sender">보내는 분 <span>선택</span></label>
       <input id="sender" type="text" autocomplete="name" maxlength="50" placeholder="이름 또는 닉네임">
-      <button class="drop" id="choose" type="button" disabled>
+      <button class="drop" id="choose" type="button">
         <span class="plus" aria-hidden="true">+</span>
         <strong>사진·영상 선택</strong>
         <span>여러 개 선택 가능 · 파일당 최대 5GB</span>
